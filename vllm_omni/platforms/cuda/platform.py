@@ -121,6 +121,18 @@ class CudaOmniPlatform(OmniPlatform, CudaPlatformBase):
 
         if selected_backend is not None:
             backend_upper = selected_backend.upper()
+            if backend_upper == "FASTVIDEO_VSA":
+                from vllm_omni.diffusion.attention.backends.utils.fastvideo_vsa import (
+                    get_fastvideo_vsa_import_error,
+                    is_fastvideo_vsa_available,
+                )
+                if not is_fastvideo_vsa_available():
+                    logger.warning(
+                        "FastVideo Kernel VSA is unavailable: %s. "
+                        "Falling back to TORCH_SDPA.",
+                        get_fastvideo_vsa_import_error(),
+                    )
+                    return DiffusionAttentionBackendEnum.TORCH_SDPA.get_path()
             if backend_upper in ("FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB"):
                 try:
                     importlib.import_module("kernels")

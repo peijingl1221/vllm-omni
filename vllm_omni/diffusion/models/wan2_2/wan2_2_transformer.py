@@ -41,9 +41,11 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutput,
 )
 from vllm_omni.diffusion.forward_context import build_local_sp_padding_mask, get_forward_context
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
+
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -677,6 +679,34 @@ class WanTransformerBlock(nn.Module):
             prefix=f"{prefix}.attn1" if prefix else "attn1",
         )
 
+        self.use_fastvideo_vsa = (self.attn1.attn.attn_backend.get_name() == "FASTVIDEO_VSA")
+
+        self.to_gate_compress = None
+
+        if self.use_fastvideo_vsa:
+            diffusion_config = get_current_diffusion_config_or_none()
+            parallel_config = (
+                diffusion_config.parallel_config
+                if diffusion_config is not None
+                else None
+            )
+            if parallel_config is not None and parallel_config.sequence_parallel_size > 1:
+                raise NotImplementedError(
+                    "The initial FASTVIDEO_VSA integration does not support sequence parallelism. "
+                    "Set sequence_parallel_size=1."
+                )
+            # Keep this at block scope so checkpoint names match FastVideo:
+            # block.N.to_gate_compress.{weight, bias}
+            self.to_gate_compress = ColumnParallelLinear(
+                dim,
+                dim,
+                bias=True,
+                gather_output=False,
+                return_bias=False,
+                quant_config=quant_config,
+                prefix=(f"{prefix}.to_gate_compress" if prefix else "to_gate_compress"),
+            )
+
         # 2. Cross-attention
         self.attn2 = WanCrossAttention(
             dim=dim,
@@ -709,6 +739,7 @@ class WanTransformerBlock(nn.Module):
         temb: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         hidden_states_mask: torch.Tensor | None = None,
+        dit_seq_shape: tuple[int, int, int] | None = None,
     ) -> torch.Tensor:
         if temb.ndim == 4:
             # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
@@ -729,7 +760,14 @@ class WanTransformerBlock(nn.Module):
 
         # 1. Self-attention
         norm_hidden_states = self.norm1(hidden_states, scale_msa, shift_msa).type_as(hidden_states)
-        self_attn_metadata = AttentionMetadata(attn_mask=hidden_states_mask)
+        metadata_extra: dict[str, Any] = {}
+        if dit_seq_shape is not None:
+            metadata_extra["dit_seq_shape"] = dit_seq_shape
+        if self.to_gate_compress is not None:
+            gate_compress = self.to_gate_compress(norm_hidden_states)
+            gate_compress = gate_compress.unflatten(2, (self.attn1.num_heads, self.attn1.head_dim))
+            metadata_extra["gate_compress"] = gate_compress
+        self_attn_metadata = AttentionMetadata(attn_mask=hidden_states_mask, extra=metadata_extra)
         attn_output = self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata)
         hidden_states = (hidden_states + attn_output * gate_msa).type_as(hidden_states)
 
@@ -1045,7 +1083,7 @@ class WanTransformer3DModel(nn.Module):
 
         # Transformer blocks
         for block in self.blocks[self.start_layer : self.end_layer]:
-            hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, hidden_states_mask)
+            hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb, hidden_states_mask, current_rope_resolution)
 
         if not is_pipeline_last_stage():
             # Non-last PP stage: hand the token sequence to the caller via IntermediateTensors.
@@ -1177,5 +1215,14 @@ class WanTransformer3DModel(nn.Module):
 
             loaded_params.add(original_name)
             loaded_params.add(lookup_name)
+
+            required_vsa_parameters = {name for name in params_dict if ".to_gate_compress" in name}
+            missing_vsa_parameters = required_vsa_parameters - loaded_params
+            if missing_vsa_parameters:
+                missing_text = ", ".join(sorted(missing_vsa_parameters)[:8])
+                raise ValueError(
+                    "FASTVIDEO_VSA requires a VSA-finetuned checkpoint containing to_gate_compress parameters. "
+                    "Missing parameters include: f{missing_text}"
+                )
 
         return loaded_params
