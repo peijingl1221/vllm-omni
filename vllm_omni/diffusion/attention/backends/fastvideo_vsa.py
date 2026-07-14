@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from vllm_omni.diffusion.attention.backends.abstract import (
-    AttentionBackend, 
-    AttentionMetadata, 
+    AttentionBackend,
+    AttentionMetadata,
     AttentionImpl,
 )
 
